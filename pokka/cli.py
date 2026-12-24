@@ -75,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--backend",
-        choices=["auto", "metal", "wgpu", "cpu"],
+        choices=["auto", "metal", "cuda", "wgpu", "cpu"],
         default="auto",
         help="Inference backend (default: auto).",
     )

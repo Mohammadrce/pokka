@@ -177,6 +177,23 @@ impl MimiCudaEncoder {
             *guard = Some(Scratch::new(&self.ctx, frames)?);
         }
         let sc = guard.as_mut().unwrap();
+        let res = self.encode_inner(samples, sc, n_samples, frames, t0, t3);
+        if res.is_err() {
+            // Ensure no in-flight async H2D/D2H transfers outlive an error or scratch reallocation.
+            let _ = self.stream.synchronize();
+        }
+        res
+    }
+
+    fn encode_inner(
+        &self,
+        samples: &[f32],
+        sc: &mut Scratch,
+        n_samples: usize,
+        frames: usize,
+        t0: usize,
+        t3: usize,
+    ) -> Result<Vec<f32>, String> {
         sc.input_host.as_mut_slice()[..n_samples].copy_from_slice(samples);
         sc.input_pcm
             .copy_from_host_async(sc.input_host.as_bytes(n_samples), &self.stream)?;

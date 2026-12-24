@@ -20,6 +20,7 @@ def test_cli_build_parser_defaults() -> None:
     assert args.temp == 0.25
     # `generate` detects the language for "auto" but rejects None.
     assert args.lang == "auto"
+    assert parser.parse_args(["Hello", "--backend", "cuda"]).backend == "cuda"
 
 
 def test_cli_generates_wav_and_lists_voices(monkeypatch, tmp_path: Path, capsys) -> None:

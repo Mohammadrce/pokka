@@ -342,7 +342,7 @@ impl CudaEngine {
         voice_frames: usize,
         params: &GenParams,
         noise_override: Option<&[f32]>,
-        mut emit: impl FnMut(&[f32]) -> bool,
+        emit: impl FnMut(&[f32]) -> bool,
     ) -> Result<GenStats, String> {
         if voice_frames >= self.capacity
             || voice.len() != voice_frames * 32
@@ -352,6 +352,24 @@ impl CudaEngine {
         }
         self.g.ctx.make_current()?;
 
+        let res = self.stream_until_inner(ids, voice, voice_frames, params, noise_override, emit);
+        if res.is_err() {
+            // Ensure no in-flight async H2D/D2H transfers outlive error recovery or Drop.
+            let _ = self.res.decode_stream.synchronize();
+            let _ = self.res.audio_stream.synchronize();
+        }
+        res
+    }
+
+    fn stream_until_inner(
+        &mut self,
+        ids: &[u32],
+        voice: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        mut emit: impl FnMut(&[f32]) -> bool,
+    ) -> Result<GenStats, String> {
         let start_wall = Instant::now();
         let prefix = 1 + ids.len() + voice_frames;
         let mut limit = params.max_steps.min(self.capacity - prefix);
@@ -376,6 +394,7 @@ impl CudaEngine {
 
         let mut batch = self.submit_batch(0, first_end, 0, prefix)?;
         self.upload_noise_range(first_end..limit, &mut rng, std_dev, noise_override)?;
+        let mut noise_tail_pending = first_end < limit;
 
         let chunk = params.chunk_frames.clamp(1, MAX_BATCH);
         let max_onset_step = first_end + 8;
@@ -385,6 +404,9 @@ impl CudaEngine {
 
         loop {
             self.res.outputs[batch.index].decode_done.synchronize()?;
+            if batch.start >= first_end {
+                noise_tail_pending = false;
+            }
             if batch.start == 0 {
                 stats.prefill_ms =
                     CudaEvent::elapsed_ms(&self.res.prefill_start, &self.res.prefill_end)?;
@@ -434,7 +456,10 @@ impl CudaEngine {
                 }
                 if !emit(pcm) {
                     if let Some(b) = next {
+                        self.res.outputs[b.index].decode_done.synchronize()?;
                         self.res.outputs[b.index].audio_done.synchronize()?;
+                    } else if noise_tail_pending {
+                        self.res.decode_stream.synchronize()?;
                     }
                     return Ok(stats);
                 }
@@ -445,6 +470,10 @@ impl CudaEngine {
                 Some(b) => batch = b,
                 None => break,
             }
+        }
+
+        if noise_tail_pending {
+            self.res.decode_stream.synchronize()?;
         }
 
         // Flush final lookahead frames on audio_stream.

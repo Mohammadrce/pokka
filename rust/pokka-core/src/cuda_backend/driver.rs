@@ -247,6 +247,9 @@ impl CudaContext {
             if count <= 0 {
                 return Err("no NVIDIA CUDA devices available".into());
             }
+            if device_ordinal < 0 {
+                return Err(format!("invalid CUDA device ordinal {device_ordinal}"));
+            }
             let mut device: CUdevice = 0;
             api.check(
                 (api.cuDeviceGet)(&mut device, if device_ordinal < count { device_ordinal } else { 0 }),
@@ -283,7 +286,10 @@ impl CudaContext {
 
             let mut ctx: CUcontext = ptr::null_mut();
             api.check((api.cuDevicePrimaryCtxRetain)(&mut ctx, device), "cuDevicePrimaryCtxRetain")?;
-            api.check((api.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent")?;
+            if let Err(err) = api.check((api.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent") {
+                let _ = (api.cuDevicePrimaryCtxRelease)(device);
+                return Err(err);
+            }
 
             Ok(Arc::new(Self {
                 api,
@@ -409,8 +415,21 @@ impl DeviceBuffer {
         Ok(buf)
     }
 
+    fn check_bounds(&self, byte_offset: usize, len: usize, op: &str) -> Result<(), String> {
+        let end = byte_offset
+            .checked_add(len)
+            .ok_or_else(|| format!("{op}: byte offset overflow ({byte_offset} + {len})"))?;
+        if end > self.bytes {
+            return Err(format!(
+                "{op}: out-of-bounds copy ({byte_offset}..{end} > {} bytes)",
+                self.bytes
+            ));
+        }
+        Ok(())
+    }
+
     pub fn copy_from_host(&self, data: &[u8]) -> Result<(), String> {
-        debug_assert!(data.len() <= self.bytes);
+        self.check_bounds(0, data.len(), "cuMemcpyHtoD")?;
         if data.is_empty() {
             return Ok(());
         }
@@ -432,7 +451,7 @@ impl DeviceBuffer {
         data: &[u8],
         stream: &CudaStream,
     ) -> Result<(), String> {
-        debug_assert!(byte_offset + data.len() <= self.bytes);
+        self.check_bounds(byte_offset, data.len(), "cuMemcpyHtoDAsync")?;
         if data.is_empty() {
             return Ok(());
         }
@@ -455,7 +474,7 @@ impl DeviceBuffer {
         dst: &mut [u8],
         stream: &CudaStream,
     ) -> Result<(), String> {
-        debug_assert!(byte_offset + dst.len() <= self.bytes);
+        self.check_bounds(byte_offset, dst.len(), "cuMemcpyDtoHAsync")?;
         if dst.is_empty() {
             return Ok(());
         }
@@ -474,7 +493,7 @@ impl DeviceBuffer {
 
     #[cfg(test)]
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<(), String> {
-        debug_assert!(dst.len() <= self.bytes);
+        self.check_bounds(0, dst.len(), "cuMemcpyDtoHAsync")?;
         if dst.is_empty() {
             return Ok(());
         }

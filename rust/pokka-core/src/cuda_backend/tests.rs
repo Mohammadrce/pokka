@@ -289,3 +289,62 @@ fn cuda_stage_profile() {
         graph_ms / n as f64
     );
 }
+
+#[test]
+#[ignore = "requires NVIDIA CUDA GPU and POKKA_GPU_BUNDLE"]
+fn cuda_early_cancel_early_eos_and_bounds() {
+    assert!(driver::CudaContext::new(-1).is_err());
+
+    let model = PokkaModel::from_dir(std::env::var("POKKA_GPU_BUNDLE").unwrap(), false).unwrap();
+    let mut engine = CudaEngine::new(&model, 512).unwrap();
+    let (_, voice) = model.resolve_voice("en-us-f", None).unwrap();
+    let ids = [
+        11968, 12089, 2634, 224, 12015, 12044, 12029, 12035, 12016, 12034, 12026, 17,
+    ];
+    let base = GenParams {
+        max_steps: 24,
+        eos_threshold: f32::INFINITY,
+        ..Default::default()
+    };
+    let expected = synth(&mut engine, voice, &ids, &base);
+
+    // 1. Repeated early cancellations on the very first chunk must synchronize pending
+    //    async noise transfers and leave the engine deterministic for subsequent calls.
+    for _ in 0..8 {
+        let mut callbacks = 0usize;
+        let _ = engine
+            .stream_until(&ids, voice, voice.len() / 32, &base, None, |_| {
+                callbacks += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(callbacks, 1);
+    }
+
+    // 2. Early EOS inside the initial 3-step batch (while tail noise DMA was queued).
+    let early_eos = GenParams {
+        max_steps: 64,
+        min_steps_before_eos: 0,
+        steps_after_eos: 2,
+        eos_threshold: f32::NEG_INFINITY,
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        let _ = synth(&mut engine, voice, &ids, &early_eos);
+    }
+
+    // 3. Subsequent full synthesis must still match the original output bit-for-bit.
+    assert_eq!(expected, synth(&mut engine, voice, &ids, &base));
+
+    // 4. DeviceBuffer bounds checks must return Err in release builds rather than OOB copy.
+    let small = driver::DeviceBuffer::alloc(&engine.g.ctx, 16).unwrap();
+    let oversized = [0u8; 32];
+    assert!(small.copy_from_host(&oversized).is_err());
+    assert!(small
+        .copy_from_host_offset_async(usize::MAX, &[1u8; 4], &engine.res.decode_stream)
+        .is_err());
+    let mut dst = [0u8; 32];
+    assert!(small
+        .copy_to_host_async(0, &mut dst, &engine.res.audio_stream)
+        .is_err());
+}
