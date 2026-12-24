@@ -161,12 +161,17 @@ pub struct EnPosTagger {
 
 impl EnPosTagger {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        const MAX_POS_BYTES: usize = 64 * 1024 * 1024;
         let owned;
         let data: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
-            let mut dec = GzDecoder::new(bytes);
+            let dec = GzDecoder::new(bytes);
             let mut buf = Vec::new();
-            dec.read_to_end(&mut buf)
+            dec.take((MAX_POS_BYTES as u64) + 1)
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("Failed to gunzip en_pos.bin.gz: {e}"))?;
+            if buf.len() > MAX_POS_BYTES {
+                return Err("en_pos.bin.gz exceeds maximum allowed decompressed size".to_string());
+            }
             owned = buf;
             &owned
         } else {
@@ -182,15 +187,21 @@ impl EnPosTagger {
             return Err(format!("Unsupported PPOS version={version} flags={flags}"));
         }
         let n_classes = u16::from_le_bytes([data[6], data[7]]) as usize;
+        if n_classes == 0 || n_classes > 256 {
+            return Err(format!("Invalid PPOS class count: {n_classes}"));
+        }
         let mut pos = 8usize;
 
         let read_slice = |pos: &mut usize, len: usize| -> Result<&[u8], String> {
-            if *pos + len > data.len() {
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| "Offset overflow in en_pos binary".to_string())?;
+            if end > data.len() {
                 return Err("Unexpected EOF in en_pos binary".to_string());
             }
-            let raw = &data[*pos..*pos + len];
+            let raw = &data[*pos..end];
             std::str::from_utf8(raw).map_err(|e| format!("Invalid UTF-8 in en_pos binary: {e}"))?;
-            *pos += len;
+            *pos = end;
             Ok(raw)
         };
 
@@ -207,14 +218,18 @@ impl EnPosTagger {
 
         let mut arena = Vec::with_capacity(data.len() / 2);
 
-        if pos + 4 > data.len() {
+        if pos.checked_add(4).is_none_or(|end| end > data.len()) {
             return Err("Unexpected EOF reading tagdict count".to_string());
         }
         let n_tagdict = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
+        // Each tagdict entry consumes at least 2 bytes; reject impossible counts before allocating.
+        if n_tagdict > (data.len() - pos) / 2 {
+            return Err("Unexpected EOF reading tagdict entries".to_string());
+        }
         let mut tagdict = Vec::with_capacity(n_tagdict);
         for _ in 0..n_tagdict {
-            if pos + 2 > data.len() {
+            if pos.checked_add(2).is_none_or(|end| end > data.len()) {
                 return Err("Unexpected EOF reading tagdict entry".to_string());
             }
             let wlen = data[pos];
@@ -229,15 +244,19 @@ impl EnPosTagger {
             tagdict.push((off, wlen, tag_idx));
         }
 
-        if pos + 4 > data.len() {
+        if pos.checked_add(4).is_none_or(|end| end > data.len()) {
             return Err("Unexpected EOF reading feature count".to_string());
         }
         let n_features = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
+        // Each feature entry consumes at least 3 bytes.
+        if n_features > (data.len() - pos) / 3 {
+            return Err("Unexpected EOF reading feature entries".to_string());
+        }
         let mut feat_index = Vec::with_capacity(n_features);
-        let mut weights_data = Vec::with_capacity(n_features * 3);
+        let mut weights_data = Vec::with_capacity((data.len() - pos) / 2);
         for _ in 0..n_features {
-            if pos + 3 > data.len() {
+            if pos.checked_add(3).is_none_or(|end| end > data.len()) {
                 return Err("Unexpected EOF reading feature header".to_string());
             }
             let flen = u16::from_le_bytes([data[pos], data[pos + 1]]);
@@ -246,9 +265,9 @@ impl EnPosTagger {
             let raw = read_slice(&mut pos, flen as usize)?;
             let off = u32::try_from(arena.len()).map_err(|_| "en_pos arena overflow")?;
             arena.extend_from_slice(raw);
-            let start = weights_data.len() as u32;
+            let start = u32::try_from(weights_data.len()).map_err(|_| "en_pos weights overflow")?;
             let need = (nw as usize) * 2;
-            if pos + need > data.len() {
+            if pos.checked_add(need).is_none_or(|end| end > data.len()) {
                 return Err("Unexpected EOF reading feature weights".to_string());
             }
             for _ in 0..nw {
@@ -520,5 +539,22 @@ mod tests {
 
         let tagger = EnPosTagger::from_bytes(&raw).unwrap();
         assert_eq!(tagger.tag(&["cat", "run"]), vec!["NN", "VB"]);
+    }
+
+    #[test]
+    fn test_ppos_rejects_zero_classes_and_inflated_counts() {
+        // n_classes == 0 would panic in tag() if accepted.
+        let mut zero_cls = b"PPOS".to_vec();
+        zero_cls.extend_from_slice(&[1u8, 0u8, 0u8, 0u8]);
+        assert!(EnPosTagger::from_bytes(&zero_cls).is_err());
+
+        // Crafted u32::MAX tagdict count must return Err instead of OOM-panicking.
+        let mut huge_td = b"PPOS".to_vec();
+        huge_td.extend_from_slice(&[1u8, 0u8]);
+        huge_td.extend_from_slice(&1u16.to_le_bytes());
+        huge_td.push(2u8);
+        huge_td.extend_from_slice(b"NN");
+        huge_td.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(EnPosTagger::from_bytes(&huge_td).is_err());
     }
 }

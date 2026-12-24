@@ -222,16 +222,40 @@ impl QLinear {
         if st.contains(&s_key) && st.contains(&qb_key) {
             let (w_shape, packed) = st.load_u8_packed(&w_key)?;
             let (s_shape, scales) = st.load_f32(&s_key)?;
-            let (_, qbiases) = st.load_f32(&qb_key)?;
-            if w_shape.len() != 2 || s_shape.len() != 2 {
+            let (qb_shape, qbiases) = st.load_f32(&qb_key)?;
+            if w_shape.len() != 2 || s_shape.len() != 2 || qb_shape != s_shape {
                 return Err(format!(
-                    "Unexpected shapes for '{prefix}': {w_shape:?} / {s_shape:?}"
+                    "Unexpected shapes for '{prefix}': w={w_shape:?}, s={s_shape:?}, b={qb_shape:?}"
                 ));
             }
             let out_dim = w_shape[0];
             let words_per_row = w_shape[1];
             let n_groups = s_shape[1];
-            let bytes_per_group = (words_per_row * 4) / n_groups;
+            if s_shape[0] != out_dim || n_groups == 0 {
+                return Err(format!(
+                    "Invalid quantized dimensions for '{prefix}': w={w_shape:?}, s={s_shape:?}"
+                ));
+            }
+            if let Some(ref b) = bias {
+                if b.len() != out_dim {
+                    return Err(format!(
+                        "Bias length {} != out_dim {out_dim} for '{prefix}'",
+                        b.len()
+                    ));
+                }
+            }
+            let row_bytes = words_per_row
+                .checked_mul(4)
+                .ok_or_else(|| format!("Quantized row width overflow for '{prefix}'"))?;
+            if row_bytes % n_groups != 0
+                || out_dim.checked_mul(row_bytes) != Some(packed.len())
+            {
+                return Err(format!(
+                    "Quantized byte size mismatch for '{prefix}': w={w_shape:?}, s={s_shape:?}, packed={}",
+                    packed.len()
+                ));
+            }
+            let bytes_per_group = row_bytes / n_groups;
             let (weights, in_dim) = match bytes_per_group {
                 32 => (
                     LinearWeights::Q4 {
@@ -240,7 +264,9 @@ impl QLinear {
                         qbiases,
                         group_size: 64,
                     },
-                    n_groups * 64,
+                    n_groups
+                        .checked_mul(64)
+                        .ok_or_else(|| format!("in_dim overflow for '{prefix}'"))?,
                 ),
                 64 => (
                     LinearWeights::Q8 {
@@ -249,7 +275,9 @@ impl QLinear {
                         qbiases,
                         group_size: 64,
                     },
-                    n_groups * 64,
+                    n_groups
+                        .checked_mul(64)
+                        .ok_or_else(|| format!("in_dim overflow for '{prefix}'"))?,
                 ),
                 16 => (
                     LinearWeights::Q4 {
@@ -258,7 +286,9 @@ impl QLinear {
                         qbiases,
                         group_size: 32,
                     },
-                    n_groups * 32,
+                    n_groups
+                        .checked_mul(32)
+                        .ok_or_else(|| format!("in_dim overflow for '{prefix}'"))?,
                 ),
                 _ => {
                     return Err(format!(
@@ -276,6 +306,15 @@ impl QLinear {
             let (w_shape, weight) = st.load_f32(&w_key)?;
             if w_shape.len() != 2 {
                 return Err(format!("Expected 2D weight for '{w_key}', got {w_shape:?}"));
+            }
+            if let Some(ref b) = bias {
+                if b.len() != w_shape[0] {
+                    return Err(format!(
+                        "Bias length {} != out_dim {} for '{prefix}'",
+                        b.len(),
+                        w_shape[0]
+                    ));
+                }
             }
             Ok(Self {
                 in_dim: w_shape[1],
@@ -2253,5 +2292,31 @@ mod tests {
         for i in 0..139 {
             assert!((sm_v[i] - exps[i] / sum).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn test_qlinear_load_rejects_malformed_shapes() {
+        fn build_st(header: &str, payload: &[u8]) -> Vec<u8> {
+            let mut out = (header.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // n_groups == 0 must return Err rather than panicking on division by zero.
+        let zero_groups = build_st(
+            r#"{"l.weight":{"dtype":"U32","shape":[2,16],"data_offsets":[0,128]},"l.scales":{"dtype":"F32","shape":[2,0],"data_offsets":[128,128]},"l.biases":{"dtype":"F32","shape":[2,0],"data_offsets":[128,128]}}"#,
+            &[0u8; 128],
+        );
+        let st = SafeTensors::parse(&zero_groups).unwrap();
+        assert!(QLinear::load(&st, "l", false).is_err());
+
+        // Mismatched bias length vs out_dim must return Err.
+        let bad_bias = build_st(
+            r#"{"l.weight":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]},"l.bias":{"dtype":"F32","shape":[3],"data_offsets":[32,44]}}"#,
+            &[0u8; 44],
+        );
+        let st2 = SafeTensors::parse(&bad_bias).unwrap();
+        assert!(QLinear::load(&st2, "l", true).is_err());
     }
 }

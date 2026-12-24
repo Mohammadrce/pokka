@@ -33,7 +33,18 @@ impl DType {
             other => Err(format!("Unsupported safetensors dtype: {other}")),
         }
     }
+
+    fn byte_size(self) -> usize {
+        match self {
+            DType::F32 | DType::U32 | DType::I32 => 4,
+            DType::F16 | DType::BF16 => 2,
+            DType::U8 => 1,
+        }
+    }
 }
+
+/// Hard cap matching HuggingFace `safetensors` to prevent OOM on malformed headers.
+const MAX_HEADER_LEN: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
@@ -87,6 +98,18 @@ fn parse_header(
                 "Tensor '{k}' offsets [{start}, {end}] out of bounds ({data_len})"
             ));
         }
+        let expected_bytes = info
+            .shape
+            .iter()
+            .try_fold(dtype.byte_size(), |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| format!("Tensor '{k}' shape {:?} overflows byte size", info.shape))?;
+        if end - start != expected_bytes {
+            return Err(format!(
+                "Tensor '{k}' byte length {} does not match shape {:?} ({dtype:?}, expected {expected_bytes})",
+                end - start,
+                info.shape
+            ));
+        }
         tensors.insert(
             k,
             TensorInfo {
@@ -105,13 +128,18 @@ impl<'a> SafeTensors<'a> {
         if bytes.len() < 8 {
             return Err("Safetensors file too short".into());
         }
-        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-        if 8 + header_len > bytes.len() {
+        let header_len_u64 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        if header_len_u64 > MAX_HEADER_LEN
+            || 8u64
+                .checked_add(header_len_u64)
+                .is_none_or(|end| end > bytes.len() as u64)
+        {
             return Err(format!(
-                "Invalid safetensors header length: {header_len} > {}",
+                "Invalid safetensors header length: {header_len_u64} > {}",
                 bytes.len() - 8
             ));
         }
+        let header_len = header_len_u64 as usize;
         let data = &bytes[8 + header_len..];
         let tensors = parse_header(&bytes[8..8 + header_len], data.len())?;
         Ok(Self {
@@ -137,9 +165,10 @@ impl<'a> SafeTensors<'a> {
         file.read_exact(&mut len_buf)
             .map_err(|e| format!("Failed to read safetensors header length: {e}"))?;
         let header_len_u64 = u64::from_le_bytes(len_buf);
-        if 8u64
-            .checked_add(header_len_u64)
-            .is_none_or(|end| end > file_len)
+        if header_len_u64 > MAX_HEADER_LEN
+            || 8u64
+                .checked_add(header_len_u64)
+                .is_none_or(|end| end > file_len)
         {
             return Err(format!(
                 "Invalid safetensors header length: {header_len_u64} > {}",
@@ -333,5 +362,42 @@ impl<'a> SafeTensors<'a> {
             DType::U32 | DType::U8 => Ok((info.shape.clone(), raw.into_owned())),
             other => Err(format!("Expected U32/U8 for '{name}', got {other:?}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_safetensors(header: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn parse_rejects_header_overflow_and_shape_mismatch() {
+        // u64::MAX header length must not overflow `8 + header_len`.
+        let mut overflow = u64::MAX.to_le_bytes().to_vec();
+        overflow.extend_from_slice(b"{}");
+        assert!(SafeTensors::parse(&overflow).is_err());
+
+        // Byte span [0, 4] does not match shape [2, 2] F32 (needs 16 bytes).
+        let bad_span = make_safetensors(
+            r#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,4]}}"#,
+            &[0u8; 4],
+        );
+        assert!(SafeTensors::parse(&bad_span).is_err());
+
+        // Valid 2x2 F32 tensor parses cleanly.
+        let good = make_safetensors(
+            r#"{"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#,
+            &[0u8; 16],
+        );
+        let st = SafeTensors::parse(&good).unwrap();
+        let (shape, vals) = st.load_f32("w").unwrap();
+        assert_eq!(shape, vec![2, 2]);
+        assert_eq!(vals.len(), 4);
     }
 }
