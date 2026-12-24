@@ -5,9 +5,11 @@ pub fn detect(text: &str) -> Option<&'static str> {
     use Script::*;
     let mut counts = [0usize; 256];
     for c in text.chars() {
-        counts[c.script() as usize] += 1;
+        if let Some(slot) = counts.get_mut(c.script() as usize) {
+            *slot += 1;
+        }
     }
-    let n = |s: Script| counts[s as usize];
+    let n = |s: Script| counts.get(s as usize).copied().unwrap_or(0);
     let dominant = |s| n(s) >= 2 && n(s) >= n(Latin);
     let has = |set: &str| text.contains(|c: char| set.contains(c));
     if n(Hangul) >= 2 {
@@ -46,7 +48,7 @@ pub fn detect(text: &str) -> Option<&'static str> {
     }
     let lower = text.to_lowercase();
     let words: HashSet<_> = lower
-        .split(|c: char| !matches!(c,'a'..='z'|'à'..='ö'|'ø'..='ÿ'|'œ'|'\''))
+        .split(|c: char| !(c.is_alphabetic() || c == '\''))
         .collect();
     let mut best = None;
     let mut score = 0;
@@ -55,7 +57,16 @@ pub fn detect(text: &str) -> Option<&'static str> {
             .split_whitespace()
             .filter(|w| words.contains(w))
             .count()
-            + 3 * hints.chars().filter(|&c| lower.contains(c)).count();
+            + 3 * hints
+                .chars()
+                .filter(|&c| {
+                    if c.is_uppercase() {
+                        text.contains(c)
+                    } else {
+                        lower.contains(c)
+                    }
+                })
+                .count();
         if value > score {
             best = Some(*lang);
             score = value;
@@ -130,6 +141,11 @@ mod tests {
             ("বাংলা", "bn"),
             ("Привіт", "uk"),
             ("Bonjour, les amis sont dans la maison.", "fr"),
+            ("سلام، امروز ساعت ۸:۳۰ جلسه داریم.", "fa"),
+            ("İstanbul", "tr"),
+            ("the może", "pl"),
+            ("the před", "cs"),
+            ("the không", "vi"),
         ] {
             assert_eq!(detect(text), Some(lang));
         }

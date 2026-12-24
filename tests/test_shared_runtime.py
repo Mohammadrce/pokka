@@ -61,6 +61,60 @@ def test_chunk_limits_and_multilingual_boundaries():
         split_text_for_tts("hello", lambda s: [1, 2], max_tokens=1)
 
 
+def test_extended_latin_language_detection():
+    assert _native.detect_language("İstanbul", "en") == "tr"
+    assert _native.detect_language("the może", "en") == "pl"
+    assert _native.detect_language("the před", "en") == "cs"
+    assert _native.detect_language("the không", "en") == "vi"
+    assert _native.detect_language("سلام، امروز ساعت ۸:۳۰ جلسه داریم.", "en") == "fa"
+
+
+def test_auto_language_resolved_once_per_request(frontend):
+    from pokka.inference.synthesis import TextSynthesis
+
+    seen_langs: list[str] = []
+    seen_max_tokens: list[int] = []
+
+    class _FakeFrontend:
+        def encode(self, lang, text, variety=None):
+            seen_langs.append(lang)
+            return frontend.encode(lang, text, variety=variety)
+
+    class _FakeModel(TextSynthesis):
+        package_dir = None
+        package_config = None
+
+        def generate(self, token_ids, voice_latents, **kwargs):
+            seen_max_tokens.append(len(token_ids))
+            return np.zeros(2400, dtype=np.float32), {"profile": {"ttfa_ms": 1.0, "steps": 1}, "hit_cap": False}
+
+        def stream_audio(self, token_ids, voice_latents, *, profile_out=None, **kwargs):
+            if profile_out is not None:
+                profile_out.update({"ttfa_ms": 1.0, "steps": 1})
+            yield np.zeros(2400, dtype=np.float32), None
+
+    model = _FakeModel()
+    voice = np.zeros((4, 32), dtype=np.float32)
+
+    # Short trailing sentence "Tak." must inherit document language "pl" instead of flipping to "en".
+    model.generate_text(
+        "To jest bardzo długie zdanie po polsku. Tak.",
+        "auto",
+        voice,
+        frontend=_FakeFrontend(),
+        min_tokens_per_chunk=0,
+    )
+    assert seen_langs and all(lang == "pl" for lang in seen_langs)
+
+    # Cantonese with lang="auto" must receive the 110-token chunk budget (not 280).
+    seen_langs.clear()
+    seen_max_tokens.clear()
+    long_yue = "廣東話係唔係好好聽，" * 12
+    model.generate_text(long_yue, "auto", voice, frontend=_FakeFrontend(), min_tokens_per_chunk=0)
+    assert seen_langs and all(lang == "yue" for lang in seen_langs)
+    assert max(seen_max_tokens) <= 110
+
+
 def test_native_audio_processing():
     silence = np.zeros(4800, dtype=np.float32)
     speech = np.full(2400, 0.2, dtype=np.float32)

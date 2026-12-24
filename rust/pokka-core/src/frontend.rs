@@ -1307,7 +1307,7 @@ fn tokenize_latin_items(s: &str, french: bool) -> Vec<&str> {
     static EN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static FR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = (if french { &FR } else { &EN }).get_or_init(|| {
-        let letters = if french { "A-Za-zÀ-ÖØ-öø-ÿŒœ" } else { "A-Za-zÀ-ÖØ-öø-ÿ" };
+        let letters = if french { "A-Za-zÀ-ÖØ-öø-ÿŒœÆæ" } else { "A-Za-zÀ-ÖØ-öø-ÿ" };
         regex::Regex::new(&format!(
             r"\[[^\[\]]+\]\(/[^/]+/\)|<[^>\s]{{1,32}}>|[{letters}]+(?:['-][{letters}]+)*|[^{letters}\[<]+|."
         )).unwrap()

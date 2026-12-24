@@ -183,6 +183,11 @@ impl PyPokkaEngine {
         seed: u64,
     ) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyDict>)> {
         let fe = self.frontend()?;
+        let lang = if lang == "auto" {
+            pokka_core::frontend::detect_language(text)
+        } else {
+            lang
+        };
         let eff_var = variety.or((lang == "en").then_some("en-US"));
         let voice_key = voice.unwrap_or(lang);
         let (_, v_lat) = self

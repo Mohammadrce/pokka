@@ -185,10 +185,11 @@ class PokkaTTS:
         **kwargs,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Synthesize arbitrary-length text into a 24 kHz float32 waveform."""
-        v = self._resolve_voice(voice, lang, variety, text)
+        resolved_lang = detect_language(text) if lang == "auto" else lang
+        v = self._resolve_voice(voice, resolved_lang, variety, text)
         return self.model.generate_text(
             text,
-            lang,
+            resolved_lang,
             v,
             frontend=self.frontend,
             variety=variety,
@@ -207,10 +208,11 @@ class PokkaTTS:
         **kwargs,
     ) -> Iterator[np.ndarray]:
         """Stream 24 kHz float32 audio chunks for arbitrary-length text."""
-        v = self._resolve_voice(voice, lang, variety, text)
+        resolved_lang = detect_language(text) if lang == "auto" else lang
+        v = self._resolve_voice(voice, resolved_lang, variety, text)
         return self.model.stream_text(
             text,
-            lang,
+            resolved_lang,
             v,
             frontend=self.frontend,
             variety=variety,

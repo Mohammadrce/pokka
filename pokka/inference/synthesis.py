@@ -12,6 +12,7 @@ import numpy as np
 from pokka._native import Trimmer, fade, split_text_for_tts
 from pokka._native import trim_chunk_silence as _trim_chunk_silence
 from pokka.frontend import PokkaV5Frontend
+from pokka.frontend.frontend import detect_language
 from pokka.inference.voices import VoicePresets
 
 SAMPLE_RATE = 24_000
@@ -96,6 +97,7 @@ class TextSynthesis(VoicePresets):
         Each chunk stays within the token budget. The trimmer buffers trailing
         silence while releasing speech as soon as it arrives.
         """
+        language = detect_language(text) if language == "auto" else language
         eff_max_tokens = (
             default_max_tokens_per_chunk(language)
             if max_tokens_per_chunk is None
@@ -162,6 +164,7 @@ class TextSynthesis(VoicePresets):
         **stream_kwargs,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Synthesize arbitrary-length text with per-sentence chunking, edge trimming, and metadata."""
+        language = detect_language(text) if language == "auto" else language
         eff_max_tokens = (
             default_max_tokens_per_chunk(language)
             if max_tokens_per_chunk is None
